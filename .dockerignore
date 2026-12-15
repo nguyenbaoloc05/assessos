@@ -1,0 +1,17 @@
+.git
+.venv
+.env
+.env.*
+**/__pycache__
+**/.pytest_cache
+**/node_modules
+**/dist
+**/*.db
+**/*.db-shm
+**/*.db-wal
+outputs
+output_b05
+output_b06
+dataset
+reports
+samples
