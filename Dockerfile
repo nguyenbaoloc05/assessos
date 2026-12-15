@@ -1,8 +1,9 @@
 FROM node:24-bookworm-slim AS frontend
-WORKDIR /frontend
+WORKDIR /app/UI/frontend
 COPY UI/frontend/package.json UI/frontend/package-lock.json ./
 RUN npm ci --include=dev
 COPY UI/frontend/ ./
+COPY exam_folders/ /app/exam_folders/
 RUN npm run build
 
 FROM python:3.11-slim-bookworm
@@ -20,5 +21,5 @@ COPY database/ database/
 COPY utils/ utils/
 COPY configs/ configs/
 COPY exam_folders/ exam_folders/
-COPY --from=frontend /frontend/dist/ UI/frontend/dist/
+COPY --from=frontend /app/UI/frontend/dist/ UI/frontend/dist/
 CMD ["python", "-m", "UI.backend.hosted"]
