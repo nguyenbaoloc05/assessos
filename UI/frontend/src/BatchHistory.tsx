@@ -1,9 +1,9 @@
 import { useEffect,useState } from 'react'
-import { api,errorText,examLabel,examTitle,type Assessment,type BatchDetail,type BatchSummary } from './assessments'
+import { api,apiUrl,errorText,examLabel,examTitle,type Assessment,type BatchDetail,type BatchSummary } from './assessments'
 import GradedSheetPreview from './GradedSheetPreview'
 import {readPreview} from './sheetPreview'
 
-type Detail={annotated_sheet?:string;grade:{correct:number;final_score:number;items:{question:number;status:string;answer:string|null;correct_answer:string;points:number}[]}}
+type Detail={annotated_sheet?:string;original_url?:string;grade:{correct:number;final_score:number;items:{question:number;status:string;answer:string|null;correct_answer:string;points:number}[]}}
 export default function BatchHistory({exam,selected,select,resume,reports,initialPath}:{initialPath:string;exam:Assessment;selected:string;select:(id:string)=>void;resume:(b:BatchDetail)=>void;reports:boolean}){
   const [original,setOriginal]=useState(false)
   const [list,setList]=useState<BatchSummary[]>([]),[batch,setBatch]=useState<BatchDetail>(),[path,setPath]=useState('')
@@ -42,7 +42,7 @@ export default function BatchHistory({exam,selected,select,resume,reports,initia
       <div className="history-paper-layout"><div className="batch-table"><table><thead><tr><th>Sheet</th><th>Exam code</th><th>Correct</th><th>Score / {batch.exam.max_score}</th><th>Status</th></tr></thead>
         <tbody>{batch.papers.map(r=><tr key={r.path} className={r.path===path?'is-viewed':''}><td>{r.status==='graded'?<button className="view-graded-row" onClick={()=>{if(r.path!==path){setDetail(undefined);setOriginal(false);setPath(r.path)}}}>{r.path}</button>:r.path}</td><td>{r.code}</td><td>{r.correct??'—'}/{batch.exam.size}</td><td>{r.score??'—'}</td><td>{r.error??r.status}</td></tr>)}</tbody></table></div>
         {preview&&<aside><button aria-pressed={original} onClick={()=>setOriginal(!original)}>{original?'Show graded sheet':'Show original sheet'}</button>
-          <GradedSheetPreview sheet={original?{src:'/api/batches/'+batch.id+'/original?path='+encodeURIComponent(path),flags:''}:preview} name={path}/></aside>}</div>
+          <GradedSheetPreview sheet={original?{src:detail?.original_url||apiUrl('batches/'+batch.id+'/original?path='+encodeURIComponent(path)),flags:''}:preview} name={path}/></aside>}</div>
       {detail&&<details><summary>Question-by-question result</summary><table className="workspace-table"><thead><tr><th>Question</th><th>Detected</th><th>Key</th><th>Status</th><th>Points</th></tr></thead>
         <tbody>{detail.grade.items.map(item=><tr key={item.question}><td>{item.question}</td><td>{item.answer??'—'}</td><td>{item.correct_answer}</td><td>{item.status}</td><td>{item.points}</td></tr>)}</tbody></table></details>}
     </>}

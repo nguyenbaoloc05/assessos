@@ -10,6 +10,7 @@ import { ScanLine, Layers, Camera, CloudUpload, Play, SlidersHorizontal, Contact
 import type { LucideIcon } from 'lucide-react'
 import { format } from './graphicExam'
 import { courses, paperPath } from './examCourses'
+import { isSupabaseConfigured, samplePublicUrl, sampleStoragePath, uploadSheetToStorage } from './lib/supabase'
 type Props = {scanOnly:boolean;openHistory:(id:string)=>void;exam:Assessment;catalog:Assessment[];changeCourse:(id:string)=>void;openExam:()=>void;openBatch:()=>void;initialPaper?:string}
 type Result = { max_score:number; correct:number; final_score:number; items:{question:number;answer:string|null;correct_answer:string;status:string;points:number}[] }
 type ResultResponse={grade:Result;annotated_sheet?:string}
@@ -67,8 +68,9 @@ function Desk({scanOnly,openHistory,showPractice,paperId,selectPaper,openExam,op
   const input=useRef<HTMLInputElement>(null), controller=useRef<AbortController|null>(null)
   useEffect(()=>()=>controller.current?.abort(),[])
   const filename=paper ? paper.id+'.png' : 'sample20.png'
-  const source=paper && id ? '/api/exam-files/'+courseId+'/phieu/'+paperPath(id,paper) : '/form'+size+'.png'
-  const img=file?preview:courseId==='graphic'&&exam.max_score===10&&paper&&originalKeys?'/api/exam-files/graphic/da_cham/'+paper.id+'.webp':source
+  const sampleRoute=paper && id ? courseId+'/phieu/'+paperPath(id,paper) : ''
+  const source=sampleRoute ? samplePublicUrl(sampleRoute) : '/form'+size+'.png'
+  const img=file?preview:courseId==='graphic'&&exam.max_score===10&&paper&&originalKeys?samplePublicUrl('graphic/da_cham/'+paper.id+'.webp'):source
   const sample:Result|null=paper&&originalKeys&&!file&&courseId!=='machine-learning'?{max_score:exam.max_score,correct:paper.correct,final_score:paper.correct*exam.max_score/size,items:key.map((k,i)=>({question:i+1,answer:paper.answers[i],correct_answer:k,status:'VALID',points:paper.answers[i]===k ? exam.max_score/size : 0}))}:null
   const hasSampleOverlay = courseId === 'graphic' && exam.max_score === 10 && !!sample
   const hasMarkedImage = !!marked || hasSampleOverlay
@@ -81,12 +83,30 @@ function Desk({scanOnly,openHistory,showPractice,paperId,selectPaper,openExam,op
   function choose(f:File){if(!['image/jpeg','image/png'].includes(f.type)||f.size>10*1024*1024){setMessage('Choose a JPG or PNG up to 10 MB.');return}
     setFile(f);setGraded(null);setMarked(undefined);setSaved(false);saveId.current=newBatchId();setElapsed(null);setOnlyWrong(false);setMessage('');setAligned(false)}
   async function run(save=false){if(busy)return;setConfirm(false);setBusy(true);setMessage('');const abort=new AbortController();controller.current=abort
-    try{const image=file??new File([await(await fetch(source,{signal:abort.signal})).blob()],filename,{type:'image/png'})
-      const body=new FormData();body.append('file',image);body.append('answers',JSON.stringify(key));body.append('exam_code',code);body.append('form_size',String(size));body.append('confirmed_form20','true');body.append('already_aligned',String(file?aligned:!!paper))
+    try{
+      const sheetName=file?.name ?? filename
+      const body=new FormData()
+      body.append('answers',JSON.stringify(key));body.append('exam_code',code);body.append('form_size',String(size));body.append('confirmed_form20','true');body.append('already_aligned',String(file?aligned:!!paper))
+      if(file){
+        if(isSupabaseConfigured){
+          const prefix=save ? 'originals/'+saveId.current : 'trials/'+newBatchId()
+          const storagePath=await uploadSheetToStorage(file,prefix)
+          body.append('storage_path',storagePath)
+          body.append('filename',file.name)
+        }else{
+          body.append('file',file)
+        }
+      }else if(sampleRoute){
+        body.append('storage_path',sampleStoragePath(sampleRoute))
+        body.append('filename',sheetName)
+      }else{
+        const image=new File([await(await fetch(source,{signal:abort.signal})).blob()],filename,{type:'image/png'})
+        body.append('file',image)
+      }
       const start=performance.now()
       let data:ResultResponse
       if(save){
-        const path=image.name
+        const path=sheetName
         await api('batches',{...jsonRequest('POST',{id:saveId.current,exam_id:exam.id,revision:exam.revision,name:'Single sheet · '+path,papers:[{path,code,answer_code:keyCode}]}),signal:abort.signal})
         body.append('path',path)
         data=await api<ResultResponse>('batches/'+saveId.current+'/grade',{method:'POST',body,signal:abort.signal})

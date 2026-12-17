@@ -8,7 +8,8 @@ type Paper = { batch_id:string; exam_id:string; batch:string; path:string; code:
 type Props = { course:string; choose:(name:string)=>void; open:(exam:string,batch:string,path:string)=>void }
 
 function gradingTime(utc:string) {
-  return new Date(utc.replace(' ','T')+'Z').toLocaleString(undefined,{dateStyle:'short',timeStyle:'short'})
+  const iso = /[zZ]|[+-]\d{2}:?\d{2}$/.test(utc) ? utc : utc.replace(' ','T')+'Z'
+  return new Date(iso).toLocaleString(undefined,{dateStyle:'short',timeStyle:'short'})
 }
 
 export default function CourseHistory(props:Props) {

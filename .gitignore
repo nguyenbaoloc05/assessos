@@ -11,3 +11,4 @@ archive/
 *.db-shm
 .env
 .env.local
+.vercel/

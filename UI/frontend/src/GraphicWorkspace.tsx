@@ -1,5 +1,6 @@
 import { codes, exportResults, format, keys, papers } from './graphicExam'
 import GradedSheetPreview from './GradedSheetPreview'
+import { samplePublicUrl } from './lib/supabase'
 
 type DemoPage = 'Scan sheets' | 'Answer key' | 'History' | 'Reports'
 type Props = {
@@ -13,7 +14,7 @@ export default function GraphicWorkspace({ page, paperId, select, openPaper }: P
   const paper = papers.find(p => p.id === paperId)!
   const group = papers.filter(p => p.code === paper.code)
   const key = keys[paper.code]
-  const preview = '/api/exam-files/graphic/da_cham/' + paper.id + '.webp'
+  const preview = samplePublicUrl('graphic/da_cham/' + paper.id + '.webp')
   const avg = papers.reduce((sum,p) => sum + p.score, 0) / papers.length
 
   if (page === 'Reports') return <div className="gd report-view">

@@ -1,47 +1,23 @@
-"""Persistent exam catalog and grading batches for the web workspace."""
-import json
-from contextlib import closing, contextmanager
-from hashlib import sha256
-from uuid import UUID, uuid4
-from sqlite3 import IntegrityError
-from typing import Literal
+"""Persistent exam catalog and grading batches backed by Supabase Database & Storage."""
+from __future__ import annotations
 
-from fastapi import APIRouter, Form, HTTPException, Response, UploadFile
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated, Any, Callable, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from database.db import get_connection
+from UI.backend.supabase_store import (
+    SupabaseError,
+    SupabaseStore,
+    sanitize_storage_segment,
+)
 
-SAMPLES = {
-    "data-science-ai": ("Data Science and Artificial Intelligence", "Data_Science_and_Artificial_Intelligence_Form20", 20),
-    "graphic": ("Graphic Design", "Graphic_Design_Form40", 40),
-    "marketing": ("Marketing Research", "Marketing_Research_Form40", 40),
-    "big-data": ("Big Data", "Big_Data_Form20", 20),
-    "machine-learning": ("Machine Learning", "Machine_Learning_Form40", 40),
-}
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS assessments (
- id TEXT PRIMARY KEY, course TEXT NOT NULL COLLATE NOCASE, title TEXT NOT NULL COLLATE NOCASE,
- size INTEGER NOT NULL CHECK(size IN (20,40)), keys_json TEXT NOT NULL, revision INTEGER NOT NULL,
- max_score INTEGER NOT NULL DEFAULT 10 CHECK(max_score IN (10,100)),
- UNIQUE(course,title)
-);
-CREATE TABLE IF NOT EXISTS grading_batches (
- id TEXT PRIMARY KEY, exam_id TEXT NOT NULL REFERENCES assessments(id), name TEXT NOT NULL,
- snapshot TEXT NOT NULL, manifest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS batches_by_exam ON grading_batches(exam_id,created_at);
-CREATE TABLE IF NOT EXISTS batch_papers (
- batch_id TEXT NOT NULL REFERENCES grading_batches(id), path TEXT NOT NULL, code TEXT NOT NULL,
- answer_code TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, score REAL,
- correct INTEGER, grade_json TEXT, preview TEXT, digest TEXT, graded_at TEXT,
- PRIMARY KEY(batch_id,path)
-);
-CREATE TABLE IF NOT EXISTS batch_originals (
- batch_id TEXT NOT NULL, path TEXT NOT NULL, image BLOB NOT NULL, aligned INTEGER NOT NULL,
- PRIMARY KEY(batch_id,path), FOREIGN KEY(batch_id,path) REFERENCES batch_papers(batch_id,path)
-);
-"""
+MAX_FILE_BYTES = 10 * 1024 * 1024
 
 
 class ExamInput(BaseModel):
@@ -72,68 +48,102 @@ class BatchInput(BaseModel):
     papers: list[PaperInput] = Field(min_length=1)
 
 
-def exam_record(row):
-    return dict(id=row["id"], course=row["course"], title=row["title"], size=row["size"],
-                keys=json.loads(row["keys_json"]), revision=row["revision"], max_score=row["max_score"])
+def exam_record(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "course": row["course"],
+        "title": row["title"],
+        "size": row["size"],
+        "keys": row["keys"],
+        "revision": row["revision"],
+        "max_score": row.get("max_score", 10),
+    }
 
 
-def snapshot_exam(snapshot):
-    exam = json.loads(snapshot)
+def snapshot_exam(snapshot: dict[str, Any]) -> dict[str, Any]:
+    exam = dict(snapshot)
     exam.setdefault("max_score", 10)
     return exam
 
 
-def assessment_routes(db_path, library, grade_sheet):
+def _is_unique_violation(exc: SupabaseError) -> bool:
+    return exc.code == "23505" or exc.status_code == 409
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def assessment_routes(
+    store: SupabaseStore,
+    grade_sheet_bytes: Callable[..., tuple[dict[str, Any], bytes | None]],
+) -> APIRouter:
     router = APIRouter(prefix="/api")
-
-    @contextmanager
-    def connection():
-        with closing(get_connection(db_path)) as db, db:
-            yield db
-
-    with connection() as db:
-        db.executescript(SCHEMA)
-        db.execute("BEGIN IMMEDIATE")
-        if "max_score" not in {col["name"] for col in db.execute("PRAGMA table_info(assessments)")}:
-            db.execute("ALTER TABLE assessments ADD COLUMN max_score INTEGER NOT NULL DEFAULT 10 CHECK(max_score IN (10,100))")
-        if "trashed_at" not in {col["name"] for col in db.execute("PRAGMA table_info(grading_batches)")}:
-            db.execute("ALTER TABLE grading_batches ADD COLUMN trashed_at TEXT")
-        for ident, (course, folder, size) in SAMPLES.items():
-            keys = json.loads((library / folder / "dataset.json").read_text(encoding="utf-8-sig"))["keys"]
-            db.execute("INSERT OR IGNORE INTO assessments(id,course,title,size,keys_json,revision) VALUES (?,?,?,?,?,1)",
-                       (ident, course, "Practice exam", size, json.dumps(keys)))
 
     @router.get("/exams")
     def exams():
-        with connection() as db:
-            return [exam_record(row) for row in db.execute("SELECT * FROM assessments ORDER BY course,title")]
+        rows = store.select("exams", columns="id,course,title,size,max_score,keys,revision")
+        rows.sort(key=lambda r: (r["course"].lower(), r["title"].lower()))
+        return [exam_record(row) for row in rows]
 
-    def save_exam(body, ident=None):
+    def save_exam(body: ExamInput, ident: str | None = None):
         name, title = body.course.strip(), body.title.strip()
         if not name or not title or not body.keys:
             raise HTTPException(422, "Enter a course, an exam title and a complete answer key.")
         for code, answers in body.keys.items():
-            if not code.strip() or code != code.strip() or len(code)>80 or len(answers)!=body.size or any(a not in ("A","B","C","D") for a in answers):
+            if (
+                not code.strip()
+                or code != code.strip()
+                or len(code) > 80
+                or len(answers) != body.size
+                or any(a not in ("A", "B", "C", "D") for a in answers)
+            ):
                 raise HTTPException(422, f"Each exam code needs {body.size} answers from A to D.")
-        with connection() as db:
-            try:
-                existing_course = db.execute("SELECT course FROM assessments WHERE course=? LIMIT 1", (name,)).fetchone()
-                if existing_course:
-                    name = existing_course["course"]
-                if ident is None:
-                    ident = str(uuid4())
-                    db.execute("""INSERT INTO assessments(id,course,title,size,keys_json,revision,max_score)
-                                VALUES (?,?,?,?,?,1,?)""", (ident,name,title,body.size,json.dumps(body.keys),body.max_score))
-                else:
-                    scale = body.max_score if "max_score" in body.model_fields_set else None
-                    result = db.execute("""UPDATE assessments SET course=?,title=?,size=?,keys_json=?,
-                        max_score=COALESCE(?,max_score),revision=revision+1 WHERE id=? AND revision=?""",
-                        (name,title,body.size,json.dumps(body.keys),scale,ident,body.revision))
-                    if not result.rowcount:
-                        raise HTTPException(409, "The exam changed. Reload its keys before saving.")
-            except IntegrityError:
+
+        existing_rows = store.select("exams", columns="course")
+        for existing in existing_rows:
+            if existing["course"].lower() == name.lower():
+                name = existing["course"]
+                break
+
+        try:
+            if ident is None:
+                ident = str(uuid4())
+                inserted = store.insert(
+                    "exams",
+                    {
+                        "id": ident,
+                        "course": name,
+                        "title": title,
+                        "size": body.size,
+                        "max_score": body.max_score,
+                        "keys": body.keys,
+                        "revision": 1,
+                    },
+                )
+                return exam_record(inserted[0])
+
+            update_payload: dict[str, Any] = {
+                "course": name,
+                "title": title,
+                "size": body.size,
+                "keys": body.keys,
+                "revision": body.revision + 1,
+            }
+            if "max_score" in body.model_fields_set:
+                update_payload["max_score"] = body.max_score
+            updated = store.update(
+                "exams",
+                update_payload,
+                params={"id": f"eq.{ident}", "revision": f"eq.{body.revision}"},
+            )
+            if not updated:
+                raise HTTPException(409, "The exam changed. Reload its keys before saving.")
+            return exam_record(updated[0])
+        except SupabaseError as exc:
+            if _is_unique_violation(exc):
                 raise HTTPException(409, "This course already has an exam with that title.") from None
-            return exam_record(db.execute("SELECT * FROM assessments WHERE id=?", (ident,)).fetchone())
+            raise HTTPException(502, f"Database error: {exc.message}") from None
 
     @router.post("/exams")
     def create_exam(body: ExamInput):
@@ -146,167 +156,352 @@ def assessment_routes(db_path, library, grade_sheet):
     @router.post("/batches")
     def create_batch(body: BatchInput):
         ident = str(body.id)
-        manifest = json.dumps([p.model_dump() for p in body.papers], sort_keys=True)
-        with connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            old = db.execute("SELECT * FROM grading_batches WHERE id=?", (ident,)).fetchone()
-            if old:
-                if (old["exam_id"],old["manifest"],old["name"]) != (body.exam_id,manifest,body.name.strip()):
-                    raise HTTPException(409, "Batch ID already belongs to another selection.")
-                return {"id": ident}
-            row = db.execute("SELECT * FROM assessments WHERE id=?", (body.exam_id,)).fetchone()
-            if not row or row["revision"] != body.revision:
-                raise HTTPException(409, "Reload the current exam and its answer keys before grading.")
-            exam = exam_record(row)
-            if not body.name.strip() or len({p.path for p in body.papers}) != len(body.papers):
-                raise HTTPException(422, "Enter a batch name and use unique sheet paths.")
-            for p in body.papers:
-                if p.answer_code not in exam["keys"] or p.code not in (p.answer_code, "No exam code"):
-                    raise HTTPException(422, "Confirm an answer key for every selected sheet.")
-            db.execute("INSERT INTO grading_batches(id,exam_id,name,snapshot,manifest) VALUES(?,?,?,?,?)",
-                       (ident,body.exam_id,body.name.strip(),json.dumps(exam),manifest))
-            db.executemany("INSERT INTO batch_papers(batch_id,path,code,answer_code) VALUES(?,?,?,?)",
-                           [(ident,p.path,p.code,p.answer_code) for p in body.papers])
-        return {"id":ident}
+        batch_name = body.name.strip()
+        manifest = [p.model_dump() for p in body.papers]
+
+        existing = store.select(
+            "grading_batches",
+            columns="id,exam_id,name,manifest",
+            params={"id": f"eq.{ident}"},
+        )
+        if existing:
+            old = existing[0]
+            if (old["exam_id"], old["manifest"], old["name"]) != (body.exam_id, manifest, batch_name):
+                raise HTTPException(409, "Batch ID already belongs to another selection.")
+            return {"id": ident}
+
+        exam_rows = store.select(
+            "exams",
+            columns="id,course,title,size,max_score,keys,revision",
+            params={"id": f"eq.{body.exam_id}"},
+        )
+        if not exam_rows or exam_rows[0]["revision"] != body.revision:
+            raise HTTPException(409, "Reload the current exam and its answer keys before grading.")
+        exam = exam_record(exam_rows[0])
+
+        if not batch_name or len({p.path for p in body.papers}) != len(body.papers):
+            raise HTTPException(422, "Enter a batch name and use unique sheet paths.")
+        for p in body.papers:
+            if p.answer_code not in exam["keys"] or p.code not in (p.answer_code, "No exam code"):
+                raise HTTPException(422, "Confirm an answer key for every selected sheet.")
+
+        try:
+            store.insert(
+                "grading_batches",
+                {
+                    "id": ident,
+                    "exam_id": body.exam_id,
+                    "name": batch_name,
+                    "snapshot": exam,
+                    "manifest": manifest,
+                },
+                return_rows=False,
+            )
+        except SupabaseError as exc:
+            if _is_unique_violation(exc):
+                old_rows = store.select(
+                    "grading_batches",
+                    columns="id,exam_id,name,manifest",
+                    params={"id": f"eq.{ident}"},
+                )
+                if old_rows and (
+                    old_rows[0]["exam_id"],
+                    old_rows[0]["manifest"],
+                    old_rows[0]["name"],
+                ) == (body.exam_id, manifest, batch_name):
+                    return {"id": ident}
+                raise HTTPException(409, "Batch ID already belongs to another selection.") from None
+            raise HTTPException(502, f"Database error: {exc.message}") from None
+
+        try:
+            store.insert(
+                "batch_papers",
+                [
+                    {
+                        "batch_id": ident,
+                        "path": p.path,
+                        "code": p.code,
+                        "answer_code": p.answer_code,
+                    }
+                    for p in body.papers
+                ],
+                return_rows=False,
+            )
+        except SupabaseError as exc:
+            try:
+                store.delete("grading_batches", params={"id": f"eq.{ident}"})
+            except Exception:
+                pass
+            raise HTTPException(502, f"Database error: {exc.message}") from None
+
+        return {"id": ident}
 
     @router.get("/history/folders")
     def history_folders(course: str = "", trashed: bool = False):
-        with connection() as db:
-            return [dict(r) for r in db.execute("""
-                SELECT b.id,b.name,json_extract(b.snapshot,'$.course') AS course,b.created_at,
-                       b.trashed_at,count(*) AS papers
-                FROM grading_batches b JOIN batch_papers p ON p.batch_id=b.id
-                WHERE (b.trashed_at IS NOT NULL)=? AND (?='' OR json_extract(b.snapshot,'$.course')=? COLLATE NOCASE)
-                GROUP BY b.id ORDER BY COALESCE(b.trashed_at,b.created_at) DESC,b.rowid DESC""",
-                (trashed,course,course))]
+        return store.rpc("get_history_folders", {"p_course": course, "p_trashed": trashed})
 
     @router.post("/history/trash")
     def change_trash(body: TrashSelection):
-        ids = set(body.ids)
-        with connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            for ident in ids:
-                cur = db.execute("""UPDATE grading_batches SET trashed_at=CASE WHEN ?
-                    THEN COALESCE(trashed_at,CURRENT_TIMESTAMP) ELSE NULL END WHERE id=?""",(body.trashed,ident))
-                if not cur.rowcount:
-                    raise HTTPException(404, "Batch not found.")
-        return {"updated":len(ids)}
+        unique_ids = list(dict.fromkeys(body.ids))
+        validated_ids: list[str] = []
+        for ident in unique_ids:
+            try:
+                validated_ids.append(str(UUID(ident)))
+            except ValueError:
+                raise HTTPException(404, "Batch not found.") from None
+
+        existing = store.select(
+            "grading_batches",
+            columns="id,trashed_at",
+            params={"id": f"in.({','.join(validated_ids)})"},
+        )
+        by_id = {row["id"]: row for row in existing}
+        if len(by_id) != len(validated_ids):
+            raise HTTPException(404, "Batch not found.")
+
+        now_iso = _utc_now_iso()
+        for ident in validated_ids:
+            row = by_id[ident]
+            if body.trashed:
+                if row["trashed_at"] is None:
+                    store.update(
+                        "grading_batches",
+                        {"trashed_at": now_iso},
+                        params={"id": f"eq.{ident}"},
+                        return_rows=False,
+                    )
+            else:
+                if row["trashed_at"] is not None:
+                    store.update(
+                        "grading_batches",
+                        {"trashed_at": None},
+                        params={"id": f"eq.{ident}"},
+                        return_rows=False,
+                    )
+        return {"updated": len(validated_ids)}
 
     @router.get("/history/courses")
     def history_courses():
-        with connection() as db:
-            return [dict(r) for r in db.execute("""
-                SELECT json_extract(b.snapshot,'$.course') AS course, COUNT(*) AS papers,
-                       COUNT(DISTINCT b.id) AS batches, MAX(p.graded_at) AS latest
-                FROM grading_batches b JOIN batch_papers p ON p.batch_id=b.id
-                WHERE b.trashed_at IS NULL AND p.status='graded' GROUP BY course COLLATE NOCASE
-                ORDER BY latest DESC, course COLLATE NOCASE""")]
+        return store.rpc("get_history_courses", {})
 
     @router.get("/history/papers")
     def history_papers(course: str):
-        with connection() as db:
-            return [dict(r) for r in db.execute("""
-                SELECT b.id AS batch_id,b.exam_id,b.name AS batch,p.path,p.code,p.correct,p.score,p.graded_at,
-                       json_extract(b.snapshot,'$.size') AS size,
-                       COALESCE(json_extract(b.snapshot,'$.max_score'),10) AS max_score
-                FROM grading_batches b JOIN batch_papers p ON p.batch_id=b.id
-                WHERE json_extract(b.snapshot,'$.course')=? COLLATE NOCASE AND b.trashed_at IS NULL AND p.status='graded'
-                ORDER BY p.graded_at DESC,p.rowid DESC""",(course,))]
+        return store.rpc("get_history_papers", {"p_course": course})
 
     @router.get("/batches")
     def batches(exam_id: str):
-        with connection() as db:
-            return [dict(r) for r in db.execute("""
-                WITH summary AS (
-                    SELECT b.id,b.rowid AS sequence,b.name,b.snapshot,b.created_at,COUNT(*) AS total,
-                           SUM(p.status='graded') AS graded,SUM(p.status='error') AS errors,AVG(p.score) AS average
-                    FROM grading_batches b JOIN batch_papers p ON b.id=p.batch_id WHERE b.exam_id=? AND b.trashed_at IS NULL
-                    GROUP BY b.id
-                )
-                SELECT s.id,s.name,s.created_at,s.total,s.graded,s.errors,s.average,
-                    (s.total=1 AND s.graded=1 AND EXISTS (
-                        SELECT 1 FROM summary newer
-                        JOIN batch_papers n ON n.batch_id=newer.id
-                        JOIN batch_papers old ON old.batch_id=s.id AND old.digest=n.digest
-                        WHERE newer.sequence>s.sequence AND newer.total>1 AND newer.graded=newer.total
-                          AND newer.snapshot=s.snapshot AND old.code=n.code AND old.answer_code=n.answer_code
-                          AND old.score=n.score AND (old.path=n.path OR substr(n.path,-length(old.path)-1)='/'||old.path)
-                    )) AS included_in_batch
-                FROM summary s ORDER BY s.created_at DESC,s.sequence DESC""", (exam_id,))]
+        return store.rpc("get_exam_batches", {"p_exam_id": exam_id})
 
     @router.get("/batches/{ident}")
     def batch(ident: str):
-        with connection() as db:
-            b = db.execute("SELECT * FROM grading_batches WHERE id=? AND trashed_at IS NULL", (ident,)).fetchone()
-            if not b:
-                raise HTTPException(404, "Batch not found.")
-            papers = db.execute("""SELECT path,code,answer_code,status,error,score,correct,graded_at
-                FROM batch_papers WHERE batch_id=? ORDER BY rowid""", (ident,))
-            return dict(id=ident,name=b["name"],exam=snapshot_exam(b["snapshot"]),papers=[dict(p) for p in papers])
+        try:
+            batch_uuid = str(UUID(ident))
+        except ValueError:
+            raise HTTPException(404, "Batch not found.") from None
 
-    def saved_result(row):
-        grade = json.loads(row["grade_json"])
+        rows = store.select(
+            "grading_batches",
+            columns="id,name,snapshot",
+            params={"id": f"eq.{batch_uuid}", "trashed_at": "is.null"},
+        )
+        if not rows:
+            raise HTTPException(404, "Batch not found.")
+        b = rows[0]
+        papers = store.select(
+            "batch_papers",
+            columns="path,code,answer_code,status,error,score,correct,graded_at",
+            params={"batch_id": f"eq.{batch_uuid}", "order": "seq.asc"},
+        )
+        return {
+            "id": batch_uuid,
+            "name": b["name"],
+            "exam": snapshot_exam(b["snapshot"]),
+            "papers": papers,
+        }
+
+    def saved_result(row: dict[str, Any]) -> dict[str, Any]:
+        grade = dict(row["grade_json"])
         grade.setdefault("max_score", 10)
-        return dict(exam_code=row["code"], grade=grade, annotated_sheet=row["preview"])
+        return {
+            "exam_code": row["code"],
+            "grade": grade,
+            "annotated_sheet": store.public_url(row.get("graded_storage_path")),
+            "original_url": store.public_url(row.get("original_storage_path")),
+        }
 
     @router.get("/batches/{ident}/paper")
     def paper(ident: str, path: str):
-        with connection() as db:
-            row = db.execute("SELECT * FROM batch_papers WHERE batch_id=? AND path=? AND status='graded'",
-                             (ident,path)).fetchone()
-            if not row:
-                raise HTTPException(404, "Saved sheet not found.")
-            return saved_result(row)
+        try:
+            batch_uuid = str(UUID(ident))
+        except ValueError:
+            raise HTTPException(404, "Saved sheet not found.") from None
+
+        rows = store.select(
+            "batch_papers",
+            columns="code,grade_json,graded_storage_path,original_storage_path",
+            params={
+                "batch_id": f"eq.{batch_uuid}",
+                "path": f"eq.{path}",
+                "status": "eq.graded",
+            },
+        )
+        if not rows:
+            raise HTTPException(404, "Saved sheet not found.")
+        return saved_result(rows[0])
 
     @router.post("/batches/{ident}/grade")
-    def grade_batch(ident: str, file: UploadFile, path: str = Form(...), already_aligned: bool = Form(False)):
-        with connection() as db:
-            row = db.execute("""SELECT p.*,b.snapshot FROM batch_papers p JOIN grading_batches b ON b.id=p.batch_id
-                WHERE p.batch_id=? AND p.path=? AND b.trashed_at IS NULL""", (ident,path)).fetchone()
-            if not row:
-                raise HTTPException(404, "Sheet is not in this batch.")
-        exam = snapshot_exam(row["snapshot"])
-        def fingerprint():
+    def grade_batch(
+        ident: str,
+        path: Annotated[str, Form()],
+        already_aligned: Annotated[bool, Form()] = False,
+        file: Annotated[UploadFile | None, File()] = None,
+        storage_path: Annotated[str | None, Form()] = None,
+    ):
+        try:
+            batch_uuid = str(UUID(ident))
+        except ValueError:
+            raise HTTPException(404, "Sheet is not in this batch.") from None
+
+        batch_rows = store.select(
+            "grading_batches",
+            columns="id,snapshot,trashed_at",
+            params={"id": f"eq.{batch_uuid}", "trashed_at": "is.null"},
+        )
+        if not batch_rows:
+            raise HTTPException(404, "Sheet is not in this batch.")
+
+        paper_rows = store.select(
+            "batch_papers",
+            columns="batch_id,path,code,answer_code,status,grade_json,graded_storage_path,original_storage_path,digest",
+            params={"batch_id": f"eq.{batch_uuid}", "path": f"eq.{path}"},
+        )
+        if not paper_rows:
+            raise HTTPException(404, "Sheet is not in this batch.")
+
+        row = paper_rows[0]
+        exam = snapshot_exam(batch_rows[0]["snapshot"])
+
+        clean_storage_path = (storage_path or "").strip().lstrip("/") or None
+        if clean_storage_path:
+            source = store.download_bytes(clean_storage_path)
+            if len(source) > MAX_FILE_BYTES:
+                raise HTTPException(413, "Image exceeds the 10 MB limit.")
+        elif file is not None:
             file.file.seek(0)
-            return sha256(file.file.read(10*1024*1024+1)).hexdigest()
+            source = file.file.read(MAX_FILE_BYTES + 1)
+            if len(source) > MAX_FILE_BYTES:
+                raise HTTPException(413, "Image exceeds the 10 MB limit.")
+        else:
+            raise HTTPException(422, "Provide either an uploaded file or a Supabase storage_path.")
+
+        digest = sha256(source).hexdigest()
         if row["status"] == "graded":
-            if row["digest"] != fingerprint():
+            if row["digest"] != digest:
                 raise HTTPException(409, "A different image already occupies this sheet in the batch.")
             return saved_result(row)
+
         try:
-            result = grade_sheet(file,row["code"],json.dumps(exam["keys"][row["answer_code"]]),
-                                 True,None,exam["size"],already_aligned,True,max_score=exam["max_score"])
+            result, annotated_jpeg = grade_sheet_bytes(
+                source,
+                filename=Path(path).name,
+                exam_code=row["code"],
+                choices=exam["keys"][row["answer_code"]],
+                confirmed_form20=True,
+                form_size=exam["size"],
+                already_aligned=already_aligned,
+                include_preview=True,
+                max_score=exam["max_score"],
+            )
         except HTTPException as exc:
-            with connection() as db:
-                db.execute("UPDATE batch_papers SET status='error',error=? WHERE batch_id=? AND path=? AND status!='graded'",
-                           (str(exc.detail),ident,path))
+            store.update(
+                "batch_papers",
+                {"status": "error", "error": str(exc.detail)},
+                params={
+                    "batch_id": f"eq.{batch_uuid}",
+                    "path": f"eq.{path}",
+                    "status": "neq.graded",
+                },
+                return_rows=False,
+            )
             raise
+
         grade = result["grade"]
-        file.file.seek(0)
-        source = file.file.read()
-        digest = sha256(source).hexdigest()
-        with connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT trashed_at FROM grading_batches WHERE id=?", (ident,)).fetchone()["trashed_at"] is not None:
-                raise HTTPException(409, "Restore this batch before grading.")
-            cursor = db.execute("""UPDATE batch_papers SET status='graded',error=NULL,score=?,correct=?,
-                grade_json=?,preview=?,digest=?,graded_at=CURRENT_TIMESTAMP WHERE batch_id=? AND path=? AND status!='graded'""",
-                (grade["final_score"],grade["correct"],json.dumps(grade),result.get("annotated_sheet"),digest,ident,path))
-            if not cursor.rowcount:
-                stored = db.execute("SELECT * FROM batch_papers WHERE batch_id=? AND path=?", (ident,path)).fetchone()
-                if stored["digest"] != digest:
-                    raise HTTPException(409, "A different image already occupies this sheet.")
-                return saved_result(stored)
-            db.execute("INSERT INTO batch_originals VALUES(?,?,?,?)", (ident,path,source,int(already_aligned)))
-        return result
+        orig_ext = ".png" if source.startswith(b"\x89PNG") else ".jpg"
+        orig_mime = "image/png" if orig_ext == ".png" else "image/jpeg"
+        if clean_storage_path:
+            original_storage_path = clean_storage_path
+        else:
+            safe_name = sanitize_storage_segment(Path(path).name, f"sheet{orig_ext}")
+            original_storage_path = f"originals/{batch_uuid}/{digest[:16]}_{safe_name}"
+            store.upload_bytes(original_storage_path, source, orig_mime)
+
+        graded_storage_path: str | None = None
+        if annotated_jpeg:
+            safe_stem = sanitize_storage_segment(Path(path).stem, "sheet")
+            graded_storage_path = f"graded/{batch_uuid}/{digest[:16]}_{safe_stem}.jpg"
+            store.upload_bytes(graded_storage_path, annotated_jpeg, "image/jpeg")
+
+        batch_check = store.select(
+            "grading_batches",
+            columns="trashed_at",
+            params={"id": f"eq.{batch_uuid}"},
+        )
+        if not batch_check or batch_check[0]["trashed_at"] is not None:
+            raise HTTPException(409, "Restore this batch before grading.")
+
+        updated = store.update(
+            "batch_papers",
+            {
+                "status": "graded",
+                "error": None,
+                "score": grade["final_score"],
+                "correct": grade["correct"],
+                "grade_json": grade,
+                "original_storage_path": original_storage_path,
+                "graded_storage_path": graded_storage_path,
+                "already_aligned": bool(already_aligned),
+                "digest": digest,
+                "graded_at": _utc_now_iso(),
+            },
+            params={
+                "batch_id": f"eq.{batch_uuid}",
+                "path": f"eq.{path}",
+                "status": "neq.graded",
+            },
+        )
+        if not updated:
+            stored_rows = store.select(
+                "batch_papers",
+                columns="code,grade_json,graded_storage_path,original_storage_path,digest",
+                params={"batch_id": f"eq.{batch_uuid}", "path": f"eq.{path}"},
+            )
+            if not stored_rows or stored_rows[0]["digest"] != digest:
+                raise HTTPException(409, "A different image already occupies this sheet.")
+            return saved_result(stored_rows[0])
+
+        return {
+            **result,
+            "annotated_sheet": store.public_url(graded_storage_path),
+            "original_url": store.public_url(original_storage_path),
+        }
 
     @router.get("/batches/{ident}/original")
     def original(ident: str, path: str):
-        with connection() as db:
-            row = db.execute("SELECT image FROM batch_originals WHERE batch_id=? AND path=?", (ident,path)).fetchone()
-        if not row:
+        try:
+            batch_uuid = str(UUID(ident))
+        except ValueError:
+            raise HTTPException(404, "Original sheet not found.") from None
+
+        rows = store.select(
+            "batch_papers",
+            columns="original_storage_path",
+            params={"batch_id": f"eq.{batch_uuid}", "path": f"eq.{path}"},
+        )
+        if not rows or not rows[0].get("original_storage_path"):
             raise HTTPException(404, "Original sheet not found.")
-        image = row["image"]
-        return Response(image, media_type="image/png" if image.startswith(b"\x89PNG") else "image/jpeg")
+        url = store.public_url(rows[0]["original_storage_path"])
+        if not url:
+            raise HTTPException(404, "Original sheet not found.")
+        return RedirectResponse(url=url, status_code=307)
 
     return router

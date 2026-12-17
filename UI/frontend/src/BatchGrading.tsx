@@ -5,15 +5,16 @@ import { courses,courseForPath,paperPath } from './examCourses'
 import { NO_EXAM_CODE } from './examCode'
 import GradedSheetPreview from './GradedSheetPreview'
 import {readPreview,type SheetPreview} from './sheetPreview'
+import { isSupabaseConfigured, samplePublicUrl, sampleStoragePath, uploadSheetToStorage } from './lib/supabase'
 
-type Row={path:string; code:string; answerCode:string; file?:File; url?:string; selected:boolean; status:string; score?:number|null; correct?:number|null; error?:string|null}
+type Row={path:string; code:string; answerCode:string; file?:File; url?:string; storagePath?:string; selected:boolean; status:string; score?:number|null; correct?:number|null; error?:string|null}
 type Props={exam:Assessment; resume?:BatchDetail; initialFiles?:File[]; detect:(id:string,files:File[])=>void; history:(id?:string)=>void; fresh:()=>void}
 type ResponseGrade=Parameters<typeof readPreview>[0]
 const filePath=(f:File)=>f.webkitRelativePath||f.name
 
 export default function BatchGrading({exam,resume,initialFiles,detect,history,fresh}:Props){
   const sample=sampleId(exam), codes=Object.keys(exam.keys)
-  const library=sample?courses[sample].data.students.map(p=>({code:p.code,path:paperPath(sample,p),url:'/api/exam-files/'+sample+'/phieu/'+paperPath(sample,p)})):[]
+  const library=sample?courses[sample].data.students.map(p=>{const route=sample+'/phieu/'+paperPath(sample,p);return {code:p.code,path:paperPath(sample,p),url:samplePublicUrl(route),storagePath:sampleStoragePath(route)}}):[]
   const [fallback,setFallback]=useState(codes.length===1?codes[0]:'')
   const [uncodedKey,setUncodedKey]=useState(codes.includes(NO_EXAM_CODE)?NO_EXAM_CODE:codes[0])
   function newRows(files:File[]):Row[] {
@@ -63,10 +64,10 @@ export default function BatchGrading({exam,resume,initialFiles,detect,history,fr
     const added=newRows(images).filter(r=>{if(paths.has(r.path))return false;paths.add(r.path);return true})
     setRows([...rows,...added]);setNotice(added.length+' sheets added.')
   }
-  const libraryOnly=rows.length>0&&rows.every(r=>r.url&&!r.file)
+  const libraryOnly=rows.length>0&&rows.every(r=>(r.url||r.storagePath)&&!r.file)
   function addSamples(){
     const samples=new Map(library.map(p=>[p.path,p]))
-    if(id){setRows(rows.map(r=>({...r,url:samples.get(r.path)?.url??r.url})));return}
+    if(id){setRows(rows.map(r=>({...r,url:samples.get(r.path)?.url??r.url,storagePath:samples.get(r.path)?.storagePath??r.storagePath})));return}
     const known=new Set(rows.map(r=>r.path))
     const added=library.filter(p=>!known.has(p.path)).map(p=>{
       const code=fallback===NO_EXAM_CODE?fallback:codes.includes(p.code)?p.code:''
@@ -85,7 +86,7 @@ export default function BatchGrading({exam,resume,initialFiles,detect,history,fr
   async function run(){
     if(active.current||!pending.length)return
     if(!name.trim()||pending.some(r=>!r.code||!Object.hasOwn(exam.keys,r.answerCode))){setNotice('Enter a batch name and confirm each selected exam code.');return}
-    if(pending.some(r=>!r.file&&!r.url)){setNotice('Choose the original images or load matching samples for the remaining sheets.');return}
+    if(pending.some(r=>!r.file&&!r.url&&!r.storagePath)){setNotice('Choose the original images or load matching samples for the remaining sheets.');return}
     const c=new AbortController();active.current=c;setBusy(true);setNotice('')
     try{
       let batch=id
@@ -99,9 +100,21 @@ export default function BatchGrading({exam,resume,initialFiles,detect,history,fr
         if(c.signal.aborted)break
         patch(r.path,{status:'grading',error:null})
         try{
-          let image=r.file
-          if(!image){const res=await fetch(r.url!,{signal:c.signal});if(!res.ok)throw Error('Could not load this sample.');image=new File([await res.blob()],r.path.split('/').at(-1)!)}
-          const body=new FormData();body.append('path',r.path);body.append('file',image);body.append('already_aligned',String(r.file?aligned:true))
+          const body=new FormData();body.append('path',r.path);body.append('already_aligned',String(r.file?aligned:true))
+          if(r.file){
+            if(isSupabaseConfigured){
+              const uploadedPath=await uploadSheetToStorage(r.file,'originals/'+batch)
+              body.append('storage_path',uploadedPath)
+            }else{
+              body.append('file',r.file)
+            }
+          }else if(r.storagePath){
+            body.append('storage_path',r.storagePath)
+          }else{
+            const res=await fetch(r.url!,{signal:c.signal});if(!res.ok)throw Error('Could not load this sample.')
+            const image=new File([await res.blob()],r.path.split('/').at(-1)!)
+            body.append('file',image)
+          }
           const data=await api<ResponseGrade>('batches/'+batch+'/grade',{method:'POST',body,signal:c.signal})
           patch(r.path,{status:'graded',correct:data.grade.correct,score:data.grade.final_score})
           const sheet=readPreview(data);if(!shown&&sheet){shown=true;setView({path:r.path,sheet})}
@@ -129,7 +142,7 @@ export default function BatchGrading({exam,resume,initialFiles,detect,history,fr
     <td>{r.status==='graded'?r.correct+'/'+exam.size+' · '+r.score+'/'+exam.max_score:r.error??(r.status==='grading'?'Grading…':'Ready')}</td></tr>)}</tbody></table></div>
     {view&&<aside><strong>{view.path}</strong><GradedSheetPreview sheet={view.sheet} name={view.path}/></aside>}</div>:<div className="import-empty">Choose a folder or add answer sheet images to begin.</div>}
     {missingCodes>0&&<p role="status">Choose an exam code for {missingCodes} selected sheet(s) before grading.</p>}
-    {resume&&pending.some(r=>!r.file&&!r.url)&&<p>Reattach the remaining images, or load the matching library samples. Completed sheets are already saved.</p>}
+    {resume&&pending.some(r=>!r.file&&!r.url&&!r.storagePath)&&<p>Reattach the remaining images, or load the matching library samples. Completed sheets are already saved.</p>}
     <footer>{!finished&&<button className="action-primary" disabled={busy||!pending.length||missingCodes>0||!name.trim()} onClick={run}><Play size={15}/> Grade &amp; save ({pending.length})</button>}
     {busy&&<button onClick={()=>active.current?.abort()}>Stop</button>}
     {!id&&!!rows.length&&!busy&&<button onClick={()=>setRows([])}>Clear list</button>}

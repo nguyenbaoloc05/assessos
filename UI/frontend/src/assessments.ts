@@ -1,5 +1,11 @@
 import { courses, type CourseId } from './examCourses'
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '/api').trim().replace(/\/+$/, '')
+
+export function apiUrl(path: string): string {
+  return `${API_BASE}/${path.replace(/^\/+/, '')}`
+}
+
 export type Assessment = { id:string; course:string; title:string; size:number; max_score:10|100; keys:Record<string,string[]>; revision:number }
 export type BatchSummary = {included_in_batch?:number;id:string; name:string; created_at:string; total:number; graded:number; errors:number; average:number|null}
 export type SavedPaper = {path:string; code:string; answer_code:string; status:'graded'|'error'|'pending'; error:string|null; score:number|null; correct:number|null; graded_at:string|null}
@@ -10,7 +16,7 @@ export function sampleId(exam:Assessment):CourseId | undefined {
   if(courses[id].size===exam.size) return id
 }
 export async function api<T>(url:string, init?:RequestInit):Promise<T> {
-  const response=await fetch('/api/'+url,init)
+  const response=await fetch(apiUrl(url),init)
   if(!response.ok){
     const data=await response.json().catch(()=>null)
     throw Error(typeof data?.detail==='string'?data.detail:'Request failed ('+response.status+').')

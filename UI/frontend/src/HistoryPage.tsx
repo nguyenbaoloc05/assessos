@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { apiUrl } from './assessments'
 import { displayExamCode } from './examCode'
 
 type Entry = { submission_id: string; exam_code: string; source_image: string; total_score: number; submitted_at: string }
@@ -15,7 +16,7 @@ export default function HistoryPage() {
     const controller = new AbortController()
     async function load() {
       try {
-        const url = selected ? '/api/submissions/' + selected : '/api/submissions'
+        const url = selected ? apiUrl('submissions/' + selected) : apiUrl('submissions')
         const response = await fetch(url, { signal: controller.signal })
         if (!response.ok) throw new Error()
         const data = await response.json()
