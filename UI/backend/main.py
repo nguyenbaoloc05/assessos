@@ -45,12 +45,18 @@ app = FastAPI(
 )
 
 
+def _spa_index_path() -> Path | None:
+    for candidate in (ROOT / "public/index.html", ROOT / "UI/frontend/dist/index.html"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
 @app.get("/")
 def home():
-    if os.environ.get("OMR_SERVE_UI") == "1":
-        dist_index = ROOT / "UI/frontend/dist/index.html"
-        if dist_index.exists():
-            return FileResponse(dist_index)
+    index_path = _spa_index_path()
+    if index_path is not None and (os.environ.get("VERCEL") == "1" or os.environ.get("OMR_SERVE_UI") == "1"):
+        return FileResponse(index_path)
     return {"message": "OMR Assessment Studio API is running", "storage": "supabase"}
 
 
@@ -394,3 +400,12 @@ if os.environ.get("OMR_SERVE_UI") == "1":
     dist_dir = ROOT / "UI/frontend/dist"
     if dist_dir.exists():
         app.mount("/", StaticFiles(directory=dist_dir, html=True), name="studio")
+elif os.environ.get("VERCEL") == "1":
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_fallback(full_path: str):
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(404, "Not found.")
+        index_path = _spa_index_path()
+        if index_path is not None:
+            return FileResponse(index_path)
+        raise HTTPException(404, "Not found.")

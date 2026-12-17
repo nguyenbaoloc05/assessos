@@ -1,23 +1,11 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "npm --prefix UI/frontend ci",
-  "buildCommand": "npm --prefix UI/frontend run build",
-  "outputDirectory": "UI/frontend/dist",
+  "buildCommand": "npm --prefix UI/frontend ci && npm --prefix UI/frontend run build && rm -rf public && cp -r UI/frontend/dist public",
   "regions": ["sin1"],
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "excludeFiles": "{dataset/**,outputs/**,output_b05/**,output_b06/**,reports/**,samples/**,scripts/**,tests/**,docs/**,UI/frontend/**,exam_folders/**/*.png,exam_folders/**/*.webp}"
+      "excludeFiles": "{dataset/**,outputs/**,output_b05/**,output_b06/**,reports/**,samples/**,scripts/**,tests/**,docs/**,UI/frontend/**,exam_folders/**/*.png,exam_folders/**/*.webp,public/assets/**,public/*.png,public/*.svg}"
     }
-  },
-  "rewrites": [
-    {
-      "source": "/api/(.*)",
-      "destination": "/api/index.py"
-    },
-    {
-      "source": "/((?!api/).*)",
-      "destination": "/index.html"
-    }
-  ]
+  }
 }
