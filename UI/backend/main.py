@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 
@@ -45,19 +45,7 @@ app = FastAPI(
 )
 
 
-def _spa_index_path() -> Path | None:
-    for candidate in (ROOT / "public/index.html", ROOT / "UI/frontend/dist/index.html"):
-        if candidate.exists():
-            return candidate
-    return None
-
-
-@app.get("/")
-def home():
-    index_path = _spa_index_path()
-    if index_path is not None and (os.environ.get("VERCEL") == "1" or os.environ.get("OMR_SERVE_UI") == "1"):
-        return FileResponse(index_path)
-    return {"message": "OMR Assessment Studio API is running", "storage": "supabase"}
+DIST_DIR = ROOT / "UI/frontend/dist"
 
 
 @app.get("/api/health")
@@ -396,16 +384,9 @@ def get_submission(submission_id: str):
 
 app.include_router(assessment_routes(store, _grade_batch_adapter))
 
-if os.environ.get("OMR_SERVE_UI") == "1":
-    dist_dir = ROOT / "UI/frontend/dist"
-    if dist_dir.exists():
-        app.mount("/", StaticFiles(directory=dist_dir, html=True), name="studio")
-elif os.environ.get("VERCEL") == "1":
-    @app.get("/{full_path:path}", include_in_schema=False)
-    def spa_fallback(full_path: str):
-        if full_path.startswith("api/") or full_path == "api":
-            raise HTTPException(404, "Not found.")
-        index_path = _spa_index_path()
-        if index_path is not None:
-            return FileResponse(index_path)
-        raise HTTPException(404, "Not found.")
+if DIST_DIR.exists():
+    app.mount("/", StaticFiles(directory=DIST_DIR, html=True), name="studio")
+else:
+    @app.get("/")
+    def home():
+        return {"message": "OMR Assessment Studio API is running", "storage": "supabase"}
