@@ -1,62 +1,154 @@
-import { useEffect,useState } from 'react'
-import { House,ScanLine,Layers,Clock3,ChartColumn,Settings,Cpu,GraduationCap,FolderOpen } from 'lucide-react'
-import { api,errorText,type Assessment,type BatchDetail } from './assessments'
-import ExamChooser from './ExamFolders'
-import ExamDashboard from './ExamDashboard'
-import BatchGrading from './BatchGrading'
-import BatchHistory from './BatchHistory'
-import AnswerKeys from './AnswerKeys'
-import CourseHistory from './CourseHistory'
-import HistoryPage from './HistoryPage'
-import GraphicWorkspace from './GraphicWorkspace'
-import './App.css'
-import './ExamDashboard.css'
-import './Workspace.css'
-import './Desktop.css'
-import './AssessmentWorkspace.css'
+import { useCallback, useEffect, useState } from 'react'
+import { CheckSquare, Clock3, FolderOpen, KeyRound, ScanLine } from 'lucide-react'
+import { api, errorText, type Assessment, type BatchDetail } from './api'
+import { ToastBar } from './components/Overlays'
+import GradePage from './pages/GradePage'
+import BatchPage from './pages/BatchPage'
+import KeysPage from './pages/KeysPage'
+import HistoryPage from './pages/HistoryPage'
 
-const pages=['Dashboard','Scan sheets','Batch grading','Answer key','History','Reports','Settings'] as const
-type Page=(typeof pages)[number]
-const icons={'Dashboard':House,'Scan sheets':ScanLine,'Batch grading':FolderOpen,'Answer key':Layers,'History':Clock3,'Reports':ChartColumn,'Settings':Settings}
+const TABS = [
+  { id: 'grade', label: 'Grade', desc: 'Single-sheet OMR grading, bubble inspection & manual review (R).', Icon: ScanLine },
+  { id: 'batch', label: 'Batch', desc: 'Grade folders, multiple images, or sample libraries in one pass.', Icon: FolderOpen },
+  { id: 'keys', label: 'Answer Keys', desc: 'Manage courses, Form20/Form40 layouts, scales & answer keys.', Icon: KeyRound },
+  { id: 'history', label: 'History', desc: 'Inspect saved batches, graded overlays & export gradebooks.', Icon: Clock3 },
+] as const
 
-export default function App(){
-  const [page,setPage]=useState<Page>('Dashboard')
-  const [catalog,setCatalog]=useState<Assessment[]>([]),[problem,setProblem]=useState(''),[reload,setReload]=useState(0)
-  const [examId,setExamId]=useState(()=>localStorage.getItem('omr.activeExam')||'graphic')
-  const [compact,setCompact]=useState(()=>localStorage.getItem('omr.compact')==='true')
-  const [batch,setBatch]=useState(''),[resume,setResume]=useState<BatchDetail>()
-  const [files,setFiles]=useState<File[]>(),[session,setSession]=useState(0)
-  const [legacyId,setLegacyId]=useState('')
-  const exam=catalog.find(e=>e.id===examId)??catalog[0]
-  useEffect(()=>{const c=new AbortController();api<Assessment[]>('exams',{signal:c.signal}).then(rows=>{setCatalog(rows);setProblem('')}).catch(e=>{if(!c.signal.aborted)setProblem(errorText(e))});return ()=>c.abort()},[reload])
-  function newBatch(){setResume(undefined);setFiles(undefined);setSession(s=>s+1)}
-  function select(id:string){setExamId(id);localStorage.setItem('omr.activeExam',id);setBatch('');newBatch()}
-  const [historyCourse,setHistoryCourse]=useState(''),[historyPath,setHistoryPath]=useState('')
-  function history(id=''){setHistoryCourse(exam?.course??'');setHistoryPath('');setBatch(id);setPage('History')}
-  function navigate(next:Page){if(next==='History'){setHistoryCourse('');setHistoryPath('');setBatch('')}if(next==='Batch grading'&&page!==next)newBatch();setPage(next)}
-  function saved(e:Assessment){setCatalog(old=>[...old.filter(x=>x.id!==e.id),e].sort((a,b)=>a.course.localeCompare(b.course)||a.title.localeCompare(b.title)));select(e.id);setProblem('Answer keys saved.')}
-  const desk=page==='Dashboard'
-  const scanner=page==='Scan sheets'
-  return <div className={'app-layout studio-shell '+(compact?'compact':'')}>
-    <aside className="sidebar"><div className="brand"><span className="assessos-mark" aria-hidden="true"/><div><strong>AssessOS</strong><small>Optical mark grading</small></div></div>
-      <nav aria-label="Main navigation">{pages.map(p=>{const Icon=icons[p];return <button key={p} className={'nav-button '+(p===page?'active':'')} aria-current={p===page?'page':undefined} onClick={()=>{setProblem('');navigate(p)}}><Icon size={20}/>{p}</button>})}</nav>
-      <div className="sidebar-note"><div className="rail-art" aria-hidden="true"><img src="/form20.png" alt=""/><GraduationCap/></div></div></aside>
-    <main className="main-content"><header className={desk ? "page-header assessos-header" : "page-header"}>{desk?<span className="assessos-mark" aria-hidden="true"/>:<span className="app-chip"><Cpu/></span>}<div><h1>{desk?<span className="assessos-name">Assess<span>OS</span></span>:page}</h1><small>{desk?'Intelligent Assessment Platform':page==='Batch grading'?'Import sheets, confirm exam codes and save results by batch.':page==='Answer key'?'Manage courses, exams and their answer keys.':'AssessOS'}</small></div></header>
-    {problem&&<div role="status" className="catalog-notice">{problem}{!exam&&<button onClick={()=>setReload(v=>v+1)}>Retry</button>}</div>}
-    {exam?<div className={desk?'desk-host':'workspace-scroll'}>
-      {!desk&&page!=='History'&&page!=='Settings'&&<ExamChooser exam={exam} catalog={catalog} select={select}/>}
-      {(desk||scanner)&&<ExamDashboard scanOnly={scanner} openHistory={history} key={exam.id+':'+exam.revision} initialPaper={exam.id==='graphic'?legacyId:undefined} exam={exam} catalog={catalog} changeCourse={select} openExam={()=>navigate('Answer key')} openBatch={()=>navigate('Batch grading')}/>}
-      {page==='Answer key'&&<AnswerKeys key={exam.id+':'+exam.revision} exam={exam} catalog={catalog} onSaved={saved} openBatch={()=>navigate('Batch grading')}/>}
-      {page==='Batch grading'&&<BatchGrading key={exam.id+':'+session} exam={resume?.exam??exam} resume={resume} initialFiles={files} detect={(id,images)=>{select(id);setFiles(images)}} history={history} fresh={newBatch}/>}
-      {(page==='History'||page==='Reports')&&<>
-        {page==='History'&&!batch?<CourseHistory key={historyCourse} course={historyCourse} choose={setHistoryCourse}
-          open={(examId,batchId,path)=>{select(examId);setHistoryPath(path);setBatch(batchId)}}/>:
-        <BatchHistory initialPath={page==='History'?historyPath:''} key={exam.id} exam={exam} selected={batch} select={setBatch} reports={page==='Reports'} resume={b=>{setResume(b);setFiles(undefined);setSession(s=>s+1);setPage('Batch grading')}}/>}
-        {page==='History'&&<details className="studio-panel legacy"><summary>Earlier individual submissions (all courses)</summary><HistoryPage/></details>}
-        {page==='Reports'&&exam.id==='graphic'&&<details className="studio-panel legacy"><summary>Graphic Design sample report · Original 10-point scale</summary><GraphicWorkspace page={page} paperId={legacyId||'GD001'} select={setLegacyId} openPaper={id=>{setLegacyId(id);navigate('Scan sheets')}}/></details>}
-      </>}
-      {page==='Settings'&&<section className="studio-panel"><h2>Display</h2><label className="checkline"><input type="checkbox" checked={compact} onChange={e=>{setCompact(e.target.checked);localStorage.setItem('omr.compact',String(e.target.checked))}}/>Compact grade tables</label></section>}
-    </div>:!problem&&<p>Loading exam catalog…</p>}
-    {!desk&&<footer className="page-actions"><span>AssessOS</span><button onClick={()=>navigate('Reports')}>Reports</button><button onClick={()=>navigate('Dashboard')}>Open dashboard →</button></footer>}
-    </main></div>
+type TabId = (typeof TABS)[number]['id']
+
+export default function App() {
+  const [tab, setTab] = useState<TabId>('grade')
+  const [catalog, setCatalog] = useState<Assessment[]>([])
+  const [examId, setExamId] = useState(() => localStorage.getItem('omr.activeExam') || 'graphic')
+  const [resumeBatch, setResumeBatch] = useState<BatchDetail | undefined>()
+  const [historyBatchId, setHistoryBatchId] = useState('')
+  const [toast, setToast] = useState<{ msg: string; tone: 'neutral' | 'success' | 'error' }>({ msg: '', tone: 'neutral' })
+
+  const notify = useCallback((msg: string, tone: 'neutral' | 'success' | 'error' = 'neutral') => {
+    setToast({ msg, tone })
+  }, [])
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    api<Assessment[]>('exams', { signal: ctrl.signal })
+      .then(setCatalog)
+      .catch(e => {
+        if (!ctrl.signal.aborted) notify(errorText(e), 'error')
+      })
+    return () => ctrl.abort()
+  }, [notify])
+
+  const exam = catalog.find(e => e.id === examId) ?? catalog[0]
+
+  function selectExam(id: string) {
+    setExamId(id)
+    localStorage.setItem('omr.activeExam', id)
+  }
+
+  function handleSavedExam(saved: Assessment) {
+    setCatalog(old =>
+      [...old.filter(x => x.id !== saved.id), saved].sort(
+        (a, b) => a.course.localeCompare(b.course) || a.title.localeCompare(b.title),
+      ),
+    )
+    selectExam(saved.id)
+    notify('Answer keys saved.', 'success')
+  }
+
+  const activeMeta = TABS.find(t => t.id === tab)!
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <span className="brand-mark"><CheckSquare size={16} strokeWidth={2.3} /></span>
+          <div>
+            <strong>AssessOS</strong>
+            <small>OMR Cloud Studio</small>
+          </div>
+        </div>
+
+        <nav className="nav" aria-label="Main navigation">
+          {TABS.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className={`nav-btn ${tab === id ? 'active' : ''}`}
+              aria-current={tab === id ? 'page' : undefined}
+              onClick={() => {
+                if (id !== 'batch') setResumeBatch(undefined)
+                if (id === 'history') setHistoryBatchId('')
+                setTab(id)
+              }}
+            >
+              <Icon size={16} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-meta">
+          <div className="meta-row">
+            <span>Engine</span>
+            <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--text)' }}>
+              <span className="dot-live" /> v0.5
+            </span>
+          </div>
+          {exam && (
+            <div className="meta-row">
+              <span>Template</span>
+              <strong className="mono" style={{ color: 'var(--text)' }}>Form{exam.size}</strong>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="topbar-title">
+            <h1>{activeMeta.label}</h1>
+            <span>{activeMeta.desc}</span>
+          </div>
+        </header>
+
+        <div className="content">
+          {!exam ? (
+            <div className="card muted" style={{ padding: '40px 20px', textAlign: 'center' }}>
+              Loading AssessOS exam catalog…
+            </div>
+          ) : tab === 'grade' ? (
+            <GradePage key={`${exam.id}:${exam.revision}`} exam={exam} catalog={catalog} onSelectExam={selectExam} onNotify={notify} />
+          ) : tab === 'batch' ? (
+            <BatchPage
+              key={resumeBatch?.id ?? `${exam.id}:${exam.revision}`}
+              exam={resumeBatch?.exam ?? exam}
+              catalog={catalog}
+              resume={resumeBatch}
+              onSelectExam={selectExam}
+              onOpenHistory={bid => { setHistoryBatchId(bid); setTab('history') }}
+              onResetResume={() => setResumeBatch(undefined)}
+              onNotify={notify}
+            />
+          ) : tab === 'keys' ? (
+            <KeysPage
+              key={`${exam.id}:${exam.revision}`}
+              exam={exam}
+              catalog={catalog}
+              onSelectExam={selectExam}
+              onSaved={handleSavedExam}
+              onNotify={notify}
+            />
+          ) : (
+            <HistoryPage
+              initialBatchId={historyBatchId}
+              onResume={b => { setResumeBatch(b); setTab('batch') }}
+              onNotify={notify}
+            />
+          )}
+        </div>
+      </main>
+
+      <ToastBar message={toast.msg} tone={toast.tone} onClose={() => setToast(t => ({ ...t, msg: '' }))} />
+    </div>
+  )
 }

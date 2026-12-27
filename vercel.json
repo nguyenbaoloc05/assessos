@@ -5,7 +5,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "excludeFiles": "{dataset/**,outputs/**,output_b05/**,output_b06/**,reports/**,samples/**,scripts/**,tests/**,docs/**,UI/frontend/node_modules/**,UI/frontend/src/**,exam_folders/**/*.png,exam_folders/**/*.webp}"
+      "excludeFiles": "{dataset/**,outputs/**,output_b05/**,output_b06/**,presentation/**,reports/**,samples/**,scripts/**,tests/**,docs/**,UI/frontend/node_modules/**,UI/frontend/src/**,exam_folders/**/*.png,exam_folders/**/*.webp}"
     }
   }
 }
